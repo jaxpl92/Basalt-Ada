@@ -1,0 +1,60 @@
+
+name: Build Basalt-Ada Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.2.0'
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","crt","nvvm","thrust"]'
+
+      - name: Configure CMake
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          nvcc --version
+          cmake -S . -B build-ada -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=OFF
+
+      - name: Compile Basalt-Ada
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cmake --build build-ada --parallel 3
+
+      - name: Prepare portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable/bin
+          Copy-Item bin/*.exe portable/bin/
+          Get-ChildItem "$env:CUDA_PATH\bin" -Filter "*.dll" -Recurse |
+            Copy-Item -Destination portable/bin/ -Force
+          Copy-Item data,tools,serve portable/ -Recurse
+          Copy-Item README.md,LICENSE,THIRD_PARTY_LICENSES,requirements.txt portable/
+          Get-ChildItem portable/bin
+
+      - name: Upload compiled program
+        uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-Ada-Windows-RTX4000
+          path: portable/
+          retention-days: 7
+          if-no-files-found: error
