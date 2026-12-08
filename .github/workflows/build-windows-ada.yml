@@ -25,6 +25,60 @@ jobs:
           method: 'network'
           sub-packages: '["nvcc","cudart","cublas","cublas_dev","crt","nvvm","thrust"]'
 
+      - name: Apply Langfix v4 for Basalt-Ada
+        shell: python
+        run: |
+          import os
+          import shutil
+          import struct
+          import subprocess
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          revision = "2fbef076274306786a372326fc96482b39eee603"
+          upstream = f"https://raw.githubusercontent.com/yi-sudo/qwen4-langfix-basalt/{revision}"
+
+          def download(name, target):
+              with urlopen(f"{upstream}/{name}", timeout=120) as source, target.open("wb") as output:
+                  shutil.copyfileobj(source, output)
+
+          patch = Path(os.environ["RUNNER_TEMP"]) / "langfix-v4.patch"
+          download("langfix.patch", patch)
+          cmake_file = Path("src/models/qwen4exp/qwen4exp.cmake")
+          apply = ["git", "apply", "--ignore-space-change", f"--exclude={cmake_file.as_posix()}"]
+          subprocess.run([*apply, "--check", str(patch)], check=True)
+          subprocess.run([*apply, str(patch)], check=True)
+
+          # Use the Ada fork's kernel target and keep its existing CUDA sources.
+          cmake = cmake_file.read_bytes()
+          newline = b"\r\n" if b"\r\n" in cmake else b"\n"
+          anchor = b"add_library(model_qwen4exp_kernels STATIC" + newline
+          if cmake.count(anchor) != 1:
+              raise ValueError(f"Expected a single Qwen4 kernel target in {cmake_file}")
+          source = b"  src/models/qwen4exp/kernels/langfix.cu" + newline
+          cmake_file.write_bytes(cmake.replace(anchor, anchor + source, 1))
+
+          data = Path("data/langfix")
+          data.mkdir(parents=True, exist_ok=True)
+          table = data / "langfix.bin"
+          download("langfix.bin", table)
+          download("LICENSE", data / "LICENSE")
+          with table.open("rb") as file:
+              magic, version, languages, hidden, vocabulary = struct.unpack("<4s4I", file.read(20))
+          expected_size = 48 + 16 * languages + 4 * languages * (hidden + 1 + vocabulary)
+          if (magic, version, languages, hidden, vocabulary) != (b"LFX1", 2, 30, 2048, 248320):
+              raise ValueError("Expected the Qwen4 Langfix v4 table")
+          if table.stat().st_size != expected_size:
+              raise ValueError("Langfix table size does not match its header")
+          (data / "README.md").write_text(
+              "# Langfix v4\n\n"
+              f"Upstream: https://github.com/yi-sudo/qwen4-langfix-basalt/tree/{revision}\n\n"
+              "Set BASALT_LANGFIX to the absolute path of langfix.bin before starting Basalt. "
+              "Leave BASALT_LANGFIX unset to test the same build with the correction disabled.\n",
+              encoding="utf-8",
+          )
+          print(f"Validated Langfix v4 with {languages} languages ({table.stat().st_size:,} bytes).")
+
       - name: Configure CMake
         shell: cmd
         run: |
@@ -40,6 +94,18 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake --build build-ada --parallel 3
 
+      - name: Verify the Langfix executable
+        shell: python
+        run: |
+          import mmap
+          from pathlib import Path
+
+          with Path("bin/basalt.exe").open("rb") as file:
+              with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as executable:
+                  if executable.find(b"BASALT_LANGFIX\x00") == -1:
+                      raise ValueError("The compiled basalt.exe does not include Langfix")
+          print("Found the Langfix runtime selector in basalt.exe.")
+
       - name: Prepare portable package
         shell: pwsh
         run: |
@@ -54,7 +120,7 @@ jobs:
       - name: Upload compiled program
         uses: actions/upload-artifact@v4
         with:
-          name: Basalt-Ada-Windows-RTX4000
+          name: Basalt-Ada-Windows-RTX4000-Langfix-v4
           path: portable/
           retention-days: 7
           if-no-files-found: error
